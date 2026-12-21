@@ -194,20 +194,35 @@ class DependencyGroupResolver:
         :param visited: The groups which were already validated in this call.
         :param errors: An error collector in active use.
         """
+        # Walk the include graph with an explicit stack of iterators rather
+        # than recursing, so a long chain of includes cannot exhaust the
+        # interpreter recursion limit. ``stack`` remains the current include
+        # path, which is what cycle detection checks against.
         visited.add(group)
         stack.append(group)
-        for item in self._parse_group(group, errors):
+        frames = [(group, iter(self._parse_group(group, errors)))]
+        while frames:
+            current_group, items = frames[-1]
+            try:
+                item = next(items)
+            except StopIteration:
+                frames.pop()
+                stack.pop()
+                continue
             if isinstance(item, DependencyGroupInclude):
                 include_group = _normalize_name(item.include_group)
                 if include_group in stack:
                     errors.error(
-                        CyclicDependencyGroup(requested_group, group, include_group)
+                        CyclicDependencyGroup(
+                            requested_group, current_group, include_group
+                        )
                     )
                 elif include_group not in visited:
-                    self._validate(
-                        include_group, requested_group, stack, visited, errors
+                    visited.add(include_group)
+                    stack.append(include_group)
+                    frames.append(
+                        (include_group, iter(self._parse_group(include_group, errors)))
                     )
-        stack.pop()
 
     def _resolve(self, group: str) -> tuple[Requirement, ...]:
         """
@@ -215,14 +230,35 @@ class DependencyGroupResolver:
 
         :param group: The normalized name of the group to resolve.
         """
-        if group not in self._resolve_cache:
+        if group in self._resolve_cache:
+            return self._resolve_cache[group]
+
+        # Resolve in post-order with an explicit stack rather than recursing,
+        # so a long chain of includes cannot exhaust the interpreter
+        # recursion limit. Each frame is revisited once its includes are
+        # cached; the ``expanded`` flag marks that second visit.
+        pending: list[tuple[str, bool]] = [(group, False)]
+        while pending:
+            current_group, expanded = pending.pop()
+            if current_group in self._resolve_cache:
+                continue
+            if not expanded:
+                pending.append((current_group, True))
+                for item in reversed(self._parsed_groups[current_group]):
+                    if isinstance(item, DependencyGroupInclude):
+                        include_group = _normalize_name(item.include_group)
+                        if include_group not in self._resolve_cache:
+                            pending.append((include_group, False))
+                continue
             resolved: list[Requirement] = []
-            for item in self._parsed_groups[group]:
+            for item in self._parsed_groups[current_group]:
                 if isinstance(item, Requirement):
                     resolved.append(item)
                 else:
-                    resolved.extend(self._resolve(_normalize_name(item.include_group)))
-            self._resolve_cache[group] = tuple(resolved)
+                    resolved.extend(
+                        self._resolve_cache[_normalize_name(item.include_group)]
+                    )
+            self._resolve_cache[current_group] = tuple(resolved)
         return self._resolve_cache[group]
 
     def _parse_group(
