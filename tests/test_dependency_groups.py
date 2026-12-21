@@ -121,21 +121,15 @@ def test_expand_contract_model_only_does_inner_lookup_once() -> None:
     }
     resolver = DependencyGroupResolver(groups)
 
-    real_inner_resolve = resolver._resolve
-    with unittest.mock.patch(
-        "packaging.dependency_groups.DependencyGroupResolver._resolve",
-        side_effect=real_inner_resolve,
-    ) as spy:
-        resolved = resolver.resolve("root")
-        assert len(resolved) == 4
-        assert all(item.name == "attrs" for item in resolved)
+    resolved = resolver.resolve("root")
+    assert len(resolved) == 4
+    assert all(item.name == "attrs" for item in resolved)
 
-        # each of the `mid` nodes will call resolution with `contract`, but only the
-        # first of those evaluations should call for resolution of `leaf` -- after that,
-        # `contract` will be in the cache and `leaf` will not need to be resolved
-        spy.assert_any_call("leaf")
-        leaf_calls = [c for c in spy.mock_calls if c.args[0] == "leaf"]
-        assert len(leaf_calls) == 1
+    # Each of the `mid` nodes includes `contract`, but `contract` and `leaf`
+    # are resolved only once and then served from the cache, so every
+    # occurrence is the same Requirement object.
+    assert all(item is resolved[0] for item in resolved)
+    assert resolver.resolve("contract") is resolver.resolve("contract")
 
 
 def test_no_double_parse() -> None:
@@ -661,3 +655,39 @@ def test_cached_group_is_not_validated_again() -> None:
     with unittest.mock.patch.object(resolver, "_validate") as spy:
         assert resolver.resolve("test") is first
     spy.assert_not_called()
+
+
+def test_long_include_chain_does_not_hit_recursion_limit() -> None:
+    # A chain of includes longer than the interpreter recursion limit is
+    # valid data and must resolve instead of raising RecursionError.
+    groups: GroupsTable = {
+        f"group{i}": [{"include-group": f"group{i + 1}"}] for i in range(2000)
+    }
+    groups["group2000"] = ["attrs"]
+
+    assert resolve_dependency_groups(groups, "group0") == ("attrs",)
+
+
+def test_long_include_cycle_does_not_hit_recursion_limit() -> None:
+    # Cycle detection over a long chain must report the cycle rather than
+    # raising RecursionError.
+    groups: GroupsTable = {
+        f"group{i}": [{"include-group": f"group{i + 1}"}] for i in range(2000)
+    }
+    groups["group2000"] = [{"include-group": "group0"}]
+
+    with pytest.raises(
+        ExceptionGroup, match=r"\[dependency-groups\] data for 'group0' was malformed"
+    ) as excinfo:
+        resolve_dependency_groups(groups, "group0")
+
+    assert _group_contains(excinfo, CyclicDependencyGroup)
+
+
+def test_duplicate_include_resolves_each_time() -> None:
+    groups: GroupsTable = {
+        "root": [{"include-group": "leaf"}, {"include-group": "leaf"}],
+        "leaf": ["attrs"],
+    }
+
+    assert resolve_dependency_groups(groups, "root") == ("attrs", "attrs")
